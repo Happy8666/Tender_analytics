@@ -154,7 +154,6 @@ class SearchAgent:
         if "_queries" in search_params:
             queries = search_params["_queries"]
         else:
-            # ... (логика генерации как была)
             product = search_params.get("product", search_params.get("product_service", "поставщик"))
             geography = search_params.get("geography") or search_params.get("region") or "Россия"
             prompt = f"Сгенерируй 7-10 поисковых запросов для: {product} в {geography}. Только JSON массив строк."
@@ -190,39 +189,42 @@ class SearchAgent:
              yield {"type": "results", "contractors": []}
              return
 
-        # Обогащаем данные
+        # Обогащаем и фильтруем по SYSTEM.md
         enriched = []
-        import aiohttp
-        
-        async def verify_url(url: str) -> bool:
-            if not url or url == "—" or url == "":
-                return False
-            if not url.startswith("http"):
-                url = "http://" + url
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.head(url, timeout=5, allow_redirects=True) as resp:
-                        return resp.status < 400
-            except:
-                return False
-
-        print(f"💎 Starting enrichment for {len(extracted[:20])} companies...", flush=True)
-        for i, company in enumerate(extracted[:20]):
+        print(f"💎 Starting enrichment for {len(extracted[:15])} companies...", flush=True)
+        for i, company in enumerate(extracted[:15]):
             comp_name = company.get('name', 'N/A')
             url = company.get("website", "")
             
-            # Проверка ссылки перед обогащением (чтобы не придумывать данные для мертвых ссылок)
-            if url and url != "—":
-                yield {"type": "progress", "message": f"🌐 Проверка сайта: {url}..."}
-                is_alive = await verify_url(url)
-                if not is_alive:
-                    print(f"⚠️ Site {url} unreachable. Clearing URL to prevent broken links.", flush=True)
-                    company["website"] = "—" # Mark as unreachable but keep company
-
-            yield {"type": "progress", "message": f"📊 Обогащаю данные: {comp_name} ({i+1}/{len(extracted[:20])})"}
-            print(f"📊 Enriching ({i+1}/20): {comp_name}...", flush=True)
+            yield {"type": "progress", "message": f"📊 Глубокий анализ: {comp_name} ({i+1}/{len(extracted[:15])})"}
+            print(f"📊 Deep analysis ({i+1}/15): {comp_name}...", flush=True)
             
+            # Обогащаем (парсим сайт, ищем контакты)
             enriched_data = await self._enrich_company(company)
+            
+            # Валидация по SYSTEM.md: минимум 2 поля (website, email, phone)
+            valid_fields = 0
+            if enriched_data.get("website") and enriched_data.get("website") != "—": valid_fields += 1
+            
+            # Считаем почту (может быть списком или строкой)
+            emails = enriched_data.get("emails") or enriched_data.get("email")
+            if emails: valid_fields += 1
+            
+            # Считаем телефоны
+            phones = enriched_data.get("phones") or enriched_data.get("phone")
+            if phones: valid_fields += 1
+            
+            if valid_fields < 2:
+                print(f"⚠️ Company {comp_name} rejected: only {valid_fields} fields found (min 2 required).", flush=True)
+                continue
+
+            # Установка Confidence по SYSTEM.md (HIGH: сайт + контакт. MEDIUM: только сайт)
+            has_contact = (emails or phones)
+            if enriched_data.get("website") and has_contact:
+                enriched_data["confidence"] = "HIGH"
+            else:
+                enriched_data["confidence"] = "MEDIUM"
+
             enriched.append(enriched_data)
 
         yield {"type": "results", "contractors": enriched}
@@ -267,52 +269,59 @@ class SearchAgent:
         raw_results: list,
         search_params: dict
     ) -> list[dict]:
-        """Извлекает структурированные данные о компаниях (с жёсткими B2B фильтрами)"""
-
+        """
+        Извлекает структурированные данные о компаниях.
+        Использует raw_content для глубокого анализа.
+        """
         if not raw_results:
             return []
 
+        # Объединяем контент для анализа (приоритизируем raw_content)
+        # Берем первые 15-20 самых релевантных ссылок
+        context_parts = []
+        for r in raw_results[:20]:
+            title = r.get("title", "")
+            url = r.get("url", "")
+            content = r.get("raw_content") or r.get("content", "")
+            context_parts.append(f"SOURCE: {url}\nTITLE: {title}\nTEXT:\n{content[:2500]}\n---")
+
+        context_text = "\n".join(context_parts)
+
         STRICT_EXCLUSIONS = """
-СТРОГО ИСКЛЮЧАТЬ (не добавлять в результаты):
-- Маркетплейсы: Alibaba, AliExpress, eBay, Ozon, Wildberries, Avito, YouDo, SATU.kz, Farpost, Tiu.ru, Prom.ua
-- Агрегаторы и каталоги: Kompass, Exporters.SG, IndustryNet, ThomasNet, EWorldTrade
-- Доски объявлений: BLIZKO, pulscen.ru, tiu.ru, torg.ru, deal.by
-- Компании без сайта
-- Компании без подтверждения по продукту
-- Сомнительные каталоги без явного владельца бизнеса
+СТРОГО ИСКЛЮЧАТЬ:
+- Агрегаторы: Alibaba, Ozon, Avito, Tiu.ru, pulscen.ru, Kompass, и аналоги.
+- Компании без сайта.
 """
 
-        prompt = f"""Из результатов поиска извлеки ТОЛЬКО РЕАЛЬНЫХ B2B поставщиков:
+        prompt = f"""Ниже представлен текст из результатов поиска. Извлеки реально существующих B2B поставщиков (производителей/дистрибьюторов).
 
-Результаты: {str(raw_results)[:12000]}
+ТЕКСТ ДЛЯ АНАЛИЗА:
+{context_text[:50000]}
 
-Параметры поиска: {search_params}
+ПАРАМЕТРЫ ПОИСКА: {search_params}
 
 {STRICT_EXCLUSIONS}
 
-Для каждой компании извлеки:
-- name: официальное название
-- inn: ИНН (ТОЛЬКО если он явно указан в тексте)
-- website: ОФИЦИАЛЬНЫЙ САЙТ или ДОМЕН (например `sample-site.ru`). Извлекай ТОЛЬКО если домен явно виден в результатах. НЕ ПРИДУМЫВАЙ!
-- country: страна
-- company_category: Производитель | OEM/ODM | Контрактное производство | Дистрибьютор | Неопределено
-- description: чем подтверждается специализация (цитата из текста)
-- contacts: найденные контакты
-- relevance: 0-100
+Для каждого поставщика извлеки:
+- name: название
+- website: официальный домен (например, littek.ru)
+- email: почту (если есть в тексте)
+- phone: телефон (если есть)
+- company_category: Производитель | Дистрибьютор
+- description: краткое описание того, почему это подходит под запрос.
 
-КРИТИЧЕСКОЕ ПРАВИЛО: Если сайта нет в результатах — НЕ ПИШИ ЕГО (оставляй пустым).
-Если видишь только домен — пиши домен. НИКАКИХ слов "URL", "ссылка" или "не найдено".
-Верни JSON массив."""
+Верни JSON массив объектов.
+"""
 
         response = await llm_service.structured_output(
             prompt=prompt,
-            system_prompt="Извлекай только РЕАЛЬНЫЕ данные. Никаких выдуманных сайтов и названий. Только то, что есть в результатах поиска.",
-            schema_description='[{"name": "...", "inn": "...", "website": "...", "country": "...", "company_category": "...", "description": "...", "contacts": "...", "relevance": 0}]'
+            system_prompt="Ты — аналитик данных. Твоя задача — извлекать ТОЛЬКО реальные контакты из текста. Не придумывай данные.",
+            schema_description='[{"name": "...", "website": "...", "email": "...", "phone": "...", "company_category": "...", "description": "..."}]'
         )
 
         if isinstance(response, list):
             return response
-        return response.get("companies", [])
+        return response.get("suppliers", response.get("companies", []))
 
     async def _enrich_company(self, company: dict) -> dict:
         """Обогащение данных о компании"""
